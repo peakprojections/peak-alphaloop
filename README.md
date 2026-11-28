@@ -44,9 +44,14 @@ Peak-specific in it, so if you have a use for it, it's yours.
     layered over something else.
 - **Mirror loop**: plays forward then backward (without repeating the turnaround
   frames) so the end flows straight back into the start, giving a seamless loop.
-- **Basic editing**: add several clips, then trim, split, reverse, duplicate, remove and
-  drag them into order on a simple timeline, with undo/redo. Clips of different sizes and
-  frame rates are fitted to the first clip's size and frame rate.
+- **Basic editing**: add several clips, then trim, split, reverse, **flip** (mirror
+  left-to-right or top-to-bottom), duplicate, remove and drag them into order on a simple
+  timeline, with undo/redo. Clips of different sizes and frame rates are fitted to the
+  first clip's size and frame rate.
+- **Keeps existing transparency**: clips that already have an alpha channel (transparent
+  WebM, ProRes 4444, PNG-based .mov…) keep it, so you can flip, trim, reverse or loop a
+  transparent clip without re-keying it. With background removal on, the new key is combined
+  with the transparency the clip already had.
 - **Export** as **WebM** (VP9 with alpha, small), **ProRes 4444** (.mov with alpha, large,
   best for editing), or, with background removal turned off, **MP4** (H.264) and
   **ProRes 422 HQ**. Audio can be kept or dropped.
@@ -92,8 +97,10 @@ for you; on macOS and Linux it links you to the download. Start it with
    back to back.
 2. **Edit** on the timeline strip:
    - Click a clip to select it and move the playhead; drag clips to reorder them.
-   - **Split** (`S`), **Reverse** (`R`), **Duplicate** (`D`), **Remove** (`Del`),
-     **Trim start here / Trim end here**, or type exact source in/out times.
+   - **Split** (`S`), **Reverse** (`R`), **Flip horizontal** (`H`), **Flip vertical**,
+     **Duplicate** (`D`), **Remove** (`Del`), **Trim start here / Trim end here**, or type
+     exact source in/out times. Flips are per clip, so you can duplicate a clip and flip only
+     the copy.
    - Step frames with `←` `→` (`Shift` for one second), and undo/redo with `Ctrl/⌘+Z` and
      `Ctrl/⌘+Shift+Z`.
 3. **Remove background** (on by default; switch it off to just edit, loop or convert):
@@ -110,6 +117,9 @@ for you; on macOS and Linux it links you to the download. Start it with
   on **Protect interior**. It keeps any region not connected to the frame edge.
 - Mirror loops suit motion that looks natural backwards: smoke, particles, light, water,
   slow camera drifts. Walking, falling objects or text will visibly rewind.
+- Need a version of a clip that faces or travels the other way (a sleigh flying left that
+  should fly right)? Select it and press **Flip horizontal** (`H`). If the clip is already
+  transparent, switch **Remove background** off: the transparency is kept as it is.
 - Despill slightly shifts saturated colors close to the key (yellows and teals on a
   green screen). Untick **Remove color cast** if your subject really contains them.
 
@@ -127,6 +137,7 @@ alphaloop-cli embers.mp4 --mirror-loop           # seamless loop with alpha
 alphaloop-cli waves.mp4 -n -m                    # no keying, just loop -> waves-loop.mp4
 alphaloop-cli a.mp4 b.mp4 --join -n -a -o out.mp4
 alphaloop-cli clip.mp4 --start 2 --end 5.5 --reverse -n
+alphaloop-cli sleigh.webm --flip-h -n -f webm    # mirror a transparent clip left-to-right
 alphaloop-cli clips/*.mp4 -o keyed/              # batch into a folder
 alphaloop-cli --help
 ```
@@ -150,6 +161,10 @@ in the key color so the bars turn transparent too), reverses segments through a
 compressed on-disk spool, keys frames on a thread pool, and pipes them into a single
 encoder. Mirror loops replay the keyed frames from the same spool, and the audio track
 is assembled to match the video frame for frame.
+
+Transparent sources are detected (`alpha_mode` on WebM, an alpha pixel format on ProRes and
+others), decoded with libvpx for VP8/VP9 so their alpha survives, and carried through as RGBA.
+MP4 can't hold transparency, so transparent clips exported to MP4 are flattened onto black.
 
 **Decoding WebM alpha elsewhere:** FFmpeg's built-in VP9 decoder silently ignores the
 alpha channel. Anything that reads these WebM files through FFmpeg must force the

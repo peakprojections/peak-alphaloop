@@ -18,10 +18,14 @@ from pathlib import Path
 
 from . import __version__
 from .keying import preset
+import numpy as np
+
 from .media import (_SUBPROCESS, Segment, export_timeline, find_binary, probe,
-                    read_alpha_range, timeline_frame_count, Canvas)
+                    read_alpha_range, read_frame, timeline_frame_count, Canvas)
 
 REQUIRED_ENCODERS = ("libvpx-vp9", "prores_ks", "libx264", "libopus", "aac", "pcm_s16le")
+# Needed to read transparent WebM sources (FFmpeg's built-in VP9 decoder drops alpha).
+REQUIRED_DECODERS = ("libvpx-vp9",)
 
 
 def run(report_path: Path | None = None) -> int:
@@ -44,6 +48,12 @@ def run(report_path: Path | None = None) -> int:
         checks["missing_encoders"] = missing
         if missing:
             raise RuntimeError(f"FFmpeg is missing encoders: {', '.join(missing)}")
+        decoders = subprocess.run([ffmpeg, "-hide_banner", "-decoders"], capture_output=True,
+                                  text=True, stdin=subprocess.DEVNULL, **_SUBPROCESS).stdout
+        missing = [name for name in REQUIRED_DECODERS if f" {name} " not in decoders]
+        checks["missing_decoders"] = missing
+        if missing:
+            raise RuntimeError(f"FFmpeg is missing decoders: {', '.join(missing)}")
 
         # Two copies of the app must never be able to listen on the same port
         # (Windows allows it with SO_REUSEADDR, which broke session links in 1.0.0).
@@ -89,6 +99,23 @@ def run(report_path: Path | None = None) -> int:
                 if abs(frames - expected) > 1:
                     raise RuntimeError(f"{export_format}: expected {expected} frames, got {frames}")
             checks["exports"] = outputs
+
+            # Re-import the transparent WebM, flip it without keying, and make sure the
+            # transparency survives and the picture is mirrored.
+            alpha_source = work / "out.webm"
+            if not probe(alpha_source).has_alpha:
+                raise RuntimeError("Transparent WebM was not detected as having alpha.")
+            flipped = work / "flipped.webm"
+            export_timeline([Segment(alpha_source, flip_h=True)], flipped, preset("hard"), "webm",
+                            remove_background=False)
+            before = read_frame(alpha_source, 0.1)
+            after = read_frame(flipped, 0.1)
+            mirrored = before[:, ::-1]
+            error = float(np.abs(after.astype(int) - mirrored.astype(int)).mean())
+            checks["flip_alpha_roundtrip"] = {"channels": int(after.shape[2]), "mean_error": round(error, 2)}
+            if after.shape[2] != 4 or error > 6:
+                raise RuntimeError(f"Flipping a transparent clip failed (channels {after.shape[2]}, "
+                                   f"error {error:.1f}).")
     except Exception as error:  # report everything
         ok = False
         report["error"] = f"{type(error).__name__}: {error}"

@@ -213,7 +213,7 @@
     <div class="canvas checker" id="canvas">
       <div class="drop" id="drop">
         <div><strong>Drop videos here</strong>or use <em>Add clips</em> below.<br>
-          Add several to join them; trim, split, reverse and reorder them on the timeline.</div>
+          Add several to join them; trim, split, reverse, flip and reorder them on the timeline.</div>
       </div>
       <img id="preview" alt="" class="hidden">
       <video id="playback" class="hidden" controls loop playsinline></video>
@@ -233,7 +233,7 @@
 
     <div class="strip" id="strip"></div>
     <div class="striphint">Drag clips to reorder · click the strip to move the playhead ·
-      <kbd>S</kbd> split · <kbd>R</kbd> reverse · <kbd>D</kbd> duplicate · <kbd>Del</kbd> remove ·
+      <kbd>S</kbd> split · <kbd>R</kbd> reverse · <kbd>H</kbd> flip · <kbd>D</kbd> duplicate · <kbd>Del</kbd> remove ·
       <kbd>←</kbd><kbd>→</kbd> step frames</div>
   </main>
 
@@ -253,6 +253,8 @@
         <button class="btn small" id="trimEndBtn" title="Cut away everything after the playhead in this clip">Trim end here ⇥</button>
         <button class="btn small" id="splitBtn" title="Split at playhead (S)">✂ Split</button>
         <button class="btn small" id="reverseBtn" title="Play this clip backwards (R)">⇄ Reverse</button>
+        <button class="btn small" id="flipHBtn" title="Mirror left-to-right, e.g. turn something moving left into something moving right (H)">⇋ Flip horizontal</button>
+        <button class="btn small" id="flipVBtn" title="Mirror top-to-bottom">⇵ Flip vertical</button>
         <button class="btn small" id="dupBtn" title="Duplicate (D)">⧉ Duplicate</button>
         <button class="btn small danger" id="delBtn" title="Remove from timeline (Delete)">🗑 Remove</button>
         <button class="btn small" id="leftBtn" title="Move earlier">◀ Move earlier</button>
@@ -361,7 +363,7 @@
 const $ = (id) => document.getElementById(id);
 const state = {
   clips: {},            // id -> clip info from the server
-  segments: [],         // [{uid, clip, start, end, reverse}]
+  segments: [],         // [{uid, clip, start, end, reverse, flip_h, flip_v}]
   selected: null,       // uid
   frame: 0,             // playhead, in output frames
   view: "result", backdrop: "checker", preset: "soft", format: "webm",
@@ -436,9 +438,10 @@ function afterEdit() {
   if (!state.segments.length) state.selected = null;
   renderStrip(); syncControls(); schedulePreview(0);
 }
-function newSeg(clipId, start, end, reverse = false) {
-  return { uid: state.uidSeq++, clip: clipId, start, end, reverse };
+function newSeg(clipId, start, end, reverse = false, flip_h = false, flip_v = false) {
+  return { uid: state.uidSeq++, clip: clipId, start, end, reverse, flip_h, flip_v };
 }
+const flips = (s) => ({ flip_h: String(!!s.flip_h), flip_v: String(!!s.flip_v) });
 
 // ---------------------------------------------------------------- editing operations
 function splitAtPlayhead() {
@@ -449,10 +452,12 @@ function splitAtPlayhead() {
     let a, b;
     if (!s.reverse) {
       const cut = s.start + loc.local / f;
-      a = newSeg(s.clip, s.start, cut); b = newSeg(s.clip, cut, s.end);
+      a = newSeg(s.clip, s.start, cut, false, s.flip_h, s.flip_v);
+      b = newSeg(s.clip, cut, s.end, false, s.flip_h, s.flip_v);
     } else {
       const cut = s.start + (loc.n - loc.local) / f;
-      a = newSeg(s.clip, cut, s.end, true); b = newSeg(s.clip, s.start, cut, true);
+      a = newSeg(s.clip, cut, s.end, true, s.flip_h, s.flip_v);
+      b = newSeg(s.clip, s.start, cut, true, s.flip_h, s.flip_v);
     }
     state.segments.splice(loc.index, 1, a, b); state.selected = b.uid;
   });
@@ -469,9 +474,10 @@ function trimHere(which) {
   });
 }
 function toggleReverse() { const s = selectedSeg(); if (s) commit(() => { s.reverse = !s.reverse; }); }
+function toggleFlip(axis) { const s = selectedSeg(); if (s) commit(() => { s[axis] = !s[axis]; }); }
 function duplicateSel() {
   const i = segIndex(state.selected); if (i < 0) return;
-  commit(() => { const s = state.segments[i]; const c = newSeg(s.clip, s.start, s.end, s.reverse);
+  commit(() => { const s = state.segments[i]; const c = newSeg(s.clip, s.start, s.end, s.reverse, s.flip_h, s.flip_v);
     state.segments.splice(i + 1, 0, c); state.selected = c.uid; });
 }
 function removeSel() {
@@ -499,7 +505,7 @@ function thumbUrl(seg) {
   const n = segFrames(seg), forward = seg.reverse ? n - 1 : 0;
   const t = seg.start + (forward + 0.02) / fps();
   return `/api/clips/${seg.clip}/preview?` + new URLSearchParams({
-    t: t.toFixed(3), view: "plain", w: 192, format: "jpeg", canvas: state.segments[0].clip });
+    t: t.toFixed(3), view: "plain", w: 192, format: "jpeg", canvas: state.segments[0].clip, ...flips(seg) });
 }
 let dragUid = null;
 function renderStrip() {
@@ -512,8 +518,10 @@ function renderStrip() {
     b.style.backgroundImage = `url("${thumbUrl(s)}")`;
     b.draggable = true; b.dataset.uid = s.uid;
     const clip = state.clips[s.clip];
-    b.title = `${clip.name}\n${fmtTime(s.start)} – ${fmtTime(s.end)} of source${s.reverse ? " · reversed" : ""}`;
-    b.innerHTML = `<span class="lbl"></span>${s.reverse ? '<span class="tag">⇄ rev</span>' : ""}`;
+    const tags = [s.reverse && "⇄ rev", s.flip_h && "⇋ flip", s.flip_v && "⇵ flip"].filter(Boolean);
+    b.title = `${clip.name}\n${fmtTime(s.start)} – ${fmtTime(s.end)} of source` +
+      `${s.reverse ? " · reversed" : ""}${s.flip_h ? " · flipped horizontally" : ""}${s.flip_v ? " · flipped vertically" : ""}`;
+    b.innerHTML = `<span class="lbl"></span>${tags.length ? `<span class="tag">${tags.join(" · ")}</span>` : ""}`;
     b.querySelector(".lbl").textContent = `${i + 1}. ${clip.name} · ${fmtTime(n / fps())}`;
     b.onclick = (e) => {
       // Click selects the clip and puts the playhead at that point within it.
@@ -578,11 +586,14 @@ function syncControls() {
     $("clipName").textContent = clip.name;
     const fitted = cc && (clip.width !== cc.width || clip.height !== cc.height);
     $("clipInfo").textContent = `${clip.width}×${clip.height} · ${+clip.frame_rate.toFixed(3)} fps · source ${fmtTime(clip.duration)}` +
-      ` · using ${fmtTime(segFrames(seg) / f)}${seg.reverse ? " reversed" : ""}${fitted ? " · fitted to output size" : ""}`;
+      ` · using ${fmtTime(segFrames(seg) / f)}${seg.reverse ? " reversed" : ""}${seg.flip_h ? " · flipped ⇋" : ""}` +
+      `${seg.flip_v ? " · flipped ⇵" : ""}${clip.has_alpha ? " · has transparency" : ""}${fitted ? " · fitted to output size" : ""}`;
     if (document.activeElement !== $("inTime")) $("inTime").value = seg.start.toFixed(2);
     if (document.activeElement !== $("outTime")) $("outTime").value = seg.end.toFixed(2);
     $("inTime").max = $("outTime").max = clip.duration.toFixed(3);
     $("reverseBtn").classList.toggle("active", seg.reverse);
+    $("flipHBtn").classList.toggle("active", !!seg.flip_h);
+    $("flipVBtn").classList.toggle("active", !!seg.flip_v);
     $("leftBtn").disabled = i === 0; $("rightBtn").disabled = i === state.segments.length - 1;
   } else { $("clipIndex").textContent = ""; $("clipName").textContent = "—"; $("clipInfo").textContent = "Add a clip to edit it."; }
   // keying
@@ -605,7 +616,8 @@ function syncControls() {
   $("removeBg").checked = state.removeBg;
   for (const el of document.querySelectorAll(".keyonly")) el.classList.toggle("off", !state.removeBg);
   for (const b of $("viewSeg").querySelectorAll("button")) b.disabled = !state.removeBg && b.dataset.view !== "original";
-  for (const b of $("backdropSeg").querySelectorAll("button")) b.disabled = !state.removeBg;
+  for (const b of $("backdropSeg").querySelectorAll("button"))
+    b.disabled = !state.removeBg && !state.segments.some((x) => state.clips[x.clip].has_alpha);
   $("keyToggleHint").textContent = state.removeBg ? "Make the background transparent."
     : "Off: video is exported as-is (edit, loop or convert only).";
   $("formatSeg").querySelector('[data-format="mp4"]').classList.toggle("hidden", state.removeBg);
@@ -621,12 +633,19 @@ function syncControls() {
   $("loopHint").textContent = state.mirrorLoop && have
     ? `Forward then reverse: ${fmtTime(outFrames / f)} (${outFrames} frames) from ${fmtTime(total / f)}.`
     : "Plays forward, then in reverse, so the end flows back into the start.";
+  const sourceAlpha = state.segments.some((x) => state.clips[x.clip].has_alpha);
   $("outInfo").textContent = have ? `Output: ${cc.width}×${cc.height}, ${+f.toFixed(3)} fps, ${fmtTime(outFrames / f)}` +
-    (state.segments.length > 1 ? " (size and frame rate of the first clip)" : "") : "";
+    (state.segments.length > 1 ? " (size and frame rate of the first clip)" : "") +
+    (sourceAlpha && !state.removeBg ? (state.format === "mp4"
+      ? ". MP4 can't hold transparency, so transparent clips will be flattened onto black."
+      : ". Clips with transparency keep it.") : "") : "";
   $("exportBtn").disabled = !have || !!(state.job && state.job.status === "running");
   // stage backdrop
   const canvasEl = $("canvas"), playing = !$("playback").classList.contains("hidden");
-  const showBackdrop = state.removeBg && (state.view === "result" || playing);
+  // Clips that already have transparency show it over the backdrop even when we don't key.
+  const curAlpha = !!(locate(state.frame) && state.clips[locate(state.frame).seg.clip].has_alpha);
+  const showBackdrop = (state.removeBg && (state.view === "result" || playing)) ||
+    (!state.removeBg && (curAlpha || (playing && sourceAlpha && state.format !== "mp4")));
   canvasEl.classList.toggle("checker", showBackdrop && state.backdrop === "checker");
   canvasEl.style.backgroundColor = showBackdrop && state.backdrop !== "checker" ? state.backdrop : (showBackdrop ? "" : "#0a0c10");
   $("drop").classList.toggle("hidden", have || playing);
@@ -640,7 +659,7 @@ async function updatePreview() {
   const loc = locate(state.frame); if (!loc) return;
   const token = ++state.previewToken;
   const view = state.removeBg ? state.view : "plain";
-  const q = new URLSearchParams({ t: loc.source.toFixed(3), view, canvas: state.segments[0].clip,
+  const q = new URLSearchParams({ t: loc.source.toFixed(3), view, canvas: state.segments[0].clip, ...flips(loc.seg),
     ...Object.fromEntries(Object.entries(state.settings).map(([k, v]) => [k, String(v)])) });
   $("canvas").classList.add("loading");
   try {
@@ -712,7 +731,8 @@ async function startExport() {
       body: JSON.stringify({ format: state.format, settings: state.settings, crf: state.crf,
         mirror_loop: state.mirrorLoop, remove_background: state.removeBg,
         include_audio: state.includeAudio && !$("includeAudio").disabled,
-        segments: state.segments.map(({ clip, start, end, reverse }) => ({ clip, start, end, reverse })) }),
+        segments: state.segments.map(({ clip, start, end, reverse, flip_h, flip_v }) =>
+          ({ clip, start, end, reverse, flip_h: !!flip_h, flip_v: !!flip_v })) }),
     });
     state.job = job; pollJob();
   } catch (e) { finishRun(); setStatus(e.message, "err"); }
@@ -765,6 +785,8 @@ $("splitBtn").onclick = splitAtPlayhead;
 $("trimStartBtn").onclick = () => trimHere("start");
 $("trimEndBtn").onclick = () => trimHere("end");
 $("reverseBtn").onclick = toggleReverse;
+$("flipHBtn").onclick = () => toggleFlip("flip_h");
+$("flipVBtn").onclick = () => toggleFlip("flip_v");
 $("dupBtn").onclick = duplicateSel;
 $("delBtn").onclick = removeSel;
 $("leftBtn").onclick = () => moveSel(-1);
@@ -828,7 +850,7 @@ $("preview").addEventListener("click", async (e) => {
   if (x < 0 || x > 1 || y < 0 || y > 1) return;
   try {
     const { color } = await api(`/api/clips/${loc.seg.clip}/sample?` + new URLSearchParams({
-      t: loc.source.toFixed(3), x: x.toFixed(4), y: y.toFixed(4), canvas: state.segments[0].clip }));
+      t: loc.source.toFixed(3), x: x.toFixed(4), y: y.toFixed(4), canvas: state.segments[0].clip, ...flips(loc.seg) }));
     state.picking = false; state.pickedOnce = true; state.settings.background = "color";
     setKeyColor(color); setStatus(`Background color set to ${color}.`);
   } catch (err) { setStatus(err.message, "err"); }
@@ -854,6 +876,7 @@ document.addEventListener("keydown", (e) => {
     ArrowLeft: () => seek(state.frame - step), ArrowRight: () => seek(state.frame + step),
     Home: () => seek(0), End: () => seek(totalFrames() - 1),
     s: splitAtPlayhead, S: splitAtPlayhead, r: toggleReverse, R: toggleReverse,
+    h: () => toggleFlip("flip_h"), H: () => toggleFlip("flip_h"),
     d: duplicateSel, D: duplicateSel, Delete: removeSel, Backspace: removeSel,
   };
   if (keys[e.key]) { e.preventDefault(); keys[e.key](); }

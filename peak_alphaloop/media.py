@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -79,6 +80,14 @@ class VideoInfo:
     frame_count: int
     codec: str
     has_audio: bool = False
+    has_alpha: bool = False   # source already carries transparency (alpha WebM, ProRes 4444...)
+
+    @property
+    def alpha_decoder(self) -> list[str]:
+        """FFmpeg's built-in VP8/VP9 decoders drop alpha; libvpx keeps it."""
+        if not self.has_alpha:
+            return []
+        return {"vp9": ["-c:v", "libvpx-vp9"], "vp8": ["-c:v", "libvpx"]}.get(self.codec, [])
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -90,6 +99,7 @@ class VideoInfo:
             "frame_count": self.frame_count,
             "codec": self.codec,
             "has_audio": self.has_audio,
+            "has_alpha": self.has_alpha,
         }
 
 
@@ -140,8 +150,8 @@ def probe(path: Path | str) -> VideoInfo:
     completed = _run([
         find_binary("ffprobe"), "-v", "error",
         "-show_entries",
-        "stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,nb_frames,"
-        "duration:stream_tags=rotate:stream_side_data=rotation:format=duration",
+        "stream=index,codec_type,codec_name,pix_fmt,width,height,avg_frame_rate,r_frame_rate,"
+        "nb_frames,duration:stream_tags=rotate,alpha_mode:stream_side_data=rotation:format=duration",
         "-of", "json", str(path),
     ], "Reading video information")
     try:
@@ -163,10 +173,20 @@ def probe(path: Path | str) -> VideoInfo:
         width, height = height, width
     has_audio = any(s.get("codec_type") == "audio" for s in streams)
     info = VideoInfo(path, width, height, frame_rate, duration, frame_count,
-                     str(stream.get("codec_name", "unknown")), has_audio)
+                     str(stream.get("codec_name", "unknown")), has_audio, _has_alpha(stream))
     with _PROBE_LOCK:
         _PROBE_CACHE[key] = info
     return info
+
+
+_ALPHA_PIXEL_FORMATS = re.compile(r"^(yuva|rgba|bgra|argb|abgr|gbrap|ya|rgb32|bgr32|pal8)")
+
+
+def _has_alpha(stream: dict) -> bool:
+    tags = {str(k).lower(): str(v) for k, v in (stream.get("tags") or {}).items()}
+    if tags.get("alpha_mode") == "1":         # WebM/Matroska VP8/VP9 with alpha
+        return True
+    return bool(_ALPHA_PIXEL_FORMATS.match(str(stream.get("pix_fmt", ""))))
 
 
 def _rotation(stream: dict) -> int:
@@ -199,17 +219,24 @@ class Canvas:
 
 @dataclass(frozen=True)
 class Segment:
-    """A slice [start, end) of a source clip, in source seconds."""
+    """A slice [start, end) of a source clip, in source seconds.
+
+    ``flip_h`` mirrors the picture left-to-right (e.g. turn a sleigh flying left
+    into one flying right); ``flip_v`` mirrors it top-to-bottom.
+    """
     path: Path
     start: float = 0.0
     end: float | None = None
     reverse: bool = False
+    flip_h: bool = False
+    flip_v: bool = False
 
     def resolved(self) -> "Segment":
         info = probe(self.path)
         end = info.duration if self.end is None else min(float(self.end), info.duration)
         start = max(0.0, min(float(self.start), end))
-        return Segment(Path(self.path), start, end, bool(self.reverse))
+        return Segment(Path(self.path), start, end, bool(self.reverse),
+                       bool(self.flip_h), bool(self.flip_v))
 
     def frame_count(self, canvas: Canvas) -> int:
         end = self.end if self.end is not None else probe(self.path).duration
@@ -217,15 +244,22 @@ class Segment:
 
 
 def canvas_filter(canvas: Canvas, pad_rgb: tuple[int, int, int] = (0, 0, 0),
-                  fps: bool = True) -> str:
-    """Scale to fit the canvas, pad the rest with ``pad_rgb``, convert to RGB."""
-    pad = "0x{:02x}{:02x}{:02x}".format(*pad_rgb)
+                  fps: bool = True, flip_h: bool = False, flip_v: bool = False,
+                  alpha: bool = False) -> str:
+    """Optionally flip, scale to fit the canvas, pad the rest, convert to RGB(A).
+
+    With ``alpha`` the output is RGBA and the padding is transparent.
+    """
+    pad = "0x{:02x}{:02x}{:02x}".format(*pad_rgb) + ("@0" if alpha else "")
     parts = [f"fps={canvas.frame_rate}"] if fps else []
+    parts += (["hflip"] if flip_h else []) + (["vflip"] if flip_v else [])
     parts += [
         f"scale={canvas.width}:{canvas.height}:force_original_aspect_ratio=decrease:flags=bicubic",
         f"pad={canvas.width}:{canvas.height}:(ow-iw)/2:(oh-ih)/2:color={pad}",
-        "setsar=1", "format=rgb24",
+        "setsar=1", "format=rgba" if alpha else "format=rgb24",
     ]
+    if alpha:  # pad needs an alpha-capable format to make transparent bars
+        parts.insert(len(parts) - 4, "format=rgba")
     return ",".join(parts)
 
 
@@ -242,11 +276,14 @@ def pad_color(settings: KeySettings, remove_background: bool) -> tuple[int, int,
 
 def read_frame(path: Path | str, time_seconds: float, max_width: int | None = None,
                canvas: Canvas | None = None,
-               pad_rgb: tuple[int, int, int] = (0, 0, 0)) -> np.ndarray:
-    """Decode the frame at ``time_seconds`` as HxWx3 uint8.
+               pad_rgb: tuple[int, int, int] = (0, 0, 0),
+               flip_h: bool = False, flip_v: bool = False,
+               keep_alpha: bool = True) -> np.ndarray:
+    """Decode the frame at ``time_seconds`` as HxWx3 uint8 (HxWx4 for clips with alpha).
 
     With ``canvas`` the frame is fitted exactly as an export would place it.
-    ``max_width`` downscales the result for previews.
+    ``max_width`` downscales the result for previews; ``flip_h``/``flip_v``
+    mirror it like the export would.
     """
     info = probe(path)
     time_seconds = max(0.0, min(time_seconds, max(0.0, info.duration - 1.0 / float(info.frame_rate))))
@@ -256,43 +293,69 @@ def read_frame(path: Path | str, time_seconds: float, max_width: int | None = No
         height = max(2, round(height * max_width / width / 2) * 2)
         width = max_width
     fitted = Canvas(width, height, target.frame_rate)
+    alpha = keep_alpha and info.has_alpha
+    channels = 4 if alpha else 3
     command = [find_binary("ffmpeg"), "-hide_banner", "-loglevel", "error",
-               "-ss", f"{time_seconds:.4f}", "-i", str(info.path), "-map", "0:v:0",
-               "-frames:v", "1", "-vf", canvas_filter(fitted, pad_rgb, fps=False),
-               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+               "-ss", f"{time_seconds:.4f}", *(info.alpha_decoder if alpha else []),
+               "-i", str(info.path), "-map", "0:v:0",
+               "-frames:v", "1", "-vf", canvas_filter(fitted, pad_rgb, fps=False, flip_h=flip_h,
+                                                       flip_v=flip_v, alpha=alpha),
+               "-f", "rawvideo", "-pix_fmt", "rgba" if alpha else "rgb24", "-"]
     completed = subprocess.run(command, capture_output=True, check=False,
                                stdin=subprocess.DEVNULL, **_SUBPROCESS)
-    expected = width * height * 3
+    expected = width * height * channels
     if completed.returncode != 0 or len(completed.stdout) < expected:
         details = completed.stderr.decode(errors="replace").strip()[-2000:]
         raise MediaError(f"Could not decode a frame at {time_seconds:.2f}s. {details}".strip())
-    return np.frombuffer(completed.stdout[:expected], dtype=np.uint8).reshape(height, width, 3)
+    return np.frombuffer(completed.stdout[:expected], dtype=np.uint8).reshape(height, width, channels)
 
 
 def iter_segment_frames(segment: Segment, canvas: Canvas,
-                        pad_rgb: tuple[int, int, int] = (0, 0, 0)) -> Iterator[np.ndarray]:
-    """Exactly ``segment.frame_count(canvas)`` RGB frames on the canvas."""
+                        pad_rgb: tuple[int, int, int] = (0, 0, 0),
+                        alpha: bool = False) -> Iterator[np.ndarray]:
+    """Exactly ``segment.frame_count(canvas)`` frames on the canvas.
+
+    RGB frames, or RGBA when ``alpha`` (sources without transparency then get an
+    opaque alpha channel; sources with it keep theirs).
+    """
     segment = segment.resolved()
     count = segment.frame_count(canvas)
-    if not segment.reverse:
-        yield from _decode_segment(segment, canvas, pad_rgb, count)
-        return
-    with FrameSpool() as spool:
-        for frame in _decode_segment(segment, canvas, pad_rgb, count):
-            spool.append(zlib.compress(frame.tobytes(), SPOOL_COMPRESSION))
-        for index in range(len(spool) - 1, -1, -1):
-            yield np.frombuffer(spool.read(index), np.uint8).reshape(canvas.height, canvas.width, 3)
+    source_alpha = alpha and probe(segment.path).has_alpha
+    channels = 4 if source_alpha else 3
+
+    def frames() -> Iterator[np.ndarray]:
+        if not segment.reverse:
+            yield from _decode_segment(segment, canvas, pad_rgb, count, source_alpha)
+            return
+        with FrameSpool() as spool:
+            for frame in _decode_segment(segment, canvas, pad_rgb, count, source_alpha):
+                spool.append(zlib.compress(frame.tobytes(), SPOOL_COMPRESSION))
+            for index in range(len(spool) - 1, -1, -1):
+                yield np.frombuffer(spool.read(index), np.uint8).reshape(
+                    canvas.height, canvas.width, channels)
+
+    for frame in frames():
+        if alpha and not source_alpha:
+            opaque = np.empty((canvas.height, canvas.width, 4), np.uint8)
+            opaque[..., :3] = frame
+            opaque[..., 3] = 255
+            frame = opaque
+        yield frame
 
 
 def _decode_segment(segment: Segment, canvas: Canvas, pad_rgb: tuple[int, int, int],
-                    count: int) -> Iterator[np.ndarray]:
+                    count: int, alpha: bool = False) -> Iterator[np.ndarray]:
+    decoder = probe(segment.path).alpha_decoder if alpha else []
     command = [find_binary("ffmpeg"), "-hide_banner", "-loglevel", "error",
-               "-ss", f"{segment.start:.6f}", "-i", str(segment.path), "-map", "0:v:0",
-               "-vf", canvas_filter(canvas, pad_rgb), "-frames:v", str(count),
-               "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+               "-ss", f"{segment.start:.6f}", *decoder, "-i", str(segment.path), "-map", "0:v:0",
+               "-vf", canvas_filter(canvas, pad_rgb, flip_h=segment.flip_h, flip_v=segment.flip_v,
+                                    alpha=alpha),
+               "-frames:v", str(count),
+               "-f", "rawvideo", "-pix_fmt", "rgba" if alpha else "rgb24", "-"]
     produced = 0
     last: np.ndarray | None = None
-    for frame in _pipe_frames(command, canvas.width, canvas.height, segment.path.name):
+    for frame in _pipe_frames(command, canvas.width, canvas.height, segment.path.name,
+                              4 if alpha else 3):
         produced += 1
         last = frame
         yield frame
@@ -305,9 +368,14 @@ def _decode_segment(segment: Segment, canvas: Canvas, pad_rgb: tuple[int, int, i
 
 
 def iter_timeline_frames(segments: Sequence[Segment], canvas: Canvas,
-                         pad_rgb: tuple[int, int, int] = (0, 0, 0)) -> Iterator[np.ndarray]:
+                         pad_rgb: tuple[int, int, int] = (0, 0, 0),
+                         alpha: bool = False) -> Iterator[np.ndarray]:
     for segment in segments:
-        yield from iter_segment_frames(segment, canvas, pad_rgb)
+        yield from iter_segment_frames(segment, canvas, pad_rgb, alpha)
+
+
+def timeline_has_alpha(segments: Sequence[Segment]) -> bool:
+    return any(probe(segment.path).has_alpha for segment in segments)
 
 
 def iter_frames(info: VideoInfo) -> Iterator[np.ndarray]:
@@ -315,8 +383,9 @@ def iter_frames(info: VideoInfo) -> Iterator[np.ndarray]:
     yield from iter_timeline_frames([Segment(info.path)], Canvas.of(info))
 
 
-def _pipe_frames(command: list[str], width: int, height: int, name: str) -> Iterator[np.ndarray]:
-    frame_bytes = width * height * 3
+def _pipe_frames(command: list[str], width: int, height: int, name: str,
+                 channels: int = 3) -> Iterator[np.ndarray]:
+    frame_bytes = width * height * channels
     with tempfile.TemporaryFile() as log:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log,
                                    stdin=subprocess.DEVNULL, **_SUBPROCESS)
@@ -328,7 +397,7 @@ def _pipe_frames(command: list[str], width: int, height: int, name: str) -> Iter
                 if raw is None:
                     finished = True
                     break
-                yield np.frombuffer(raw, dtype=np.uint8).reshape(height, width, 3)
+                yield np.frombuffer(raw, dtype=np.uint8).reshape(height, width, channels)
         finally:
             process.stdout.close()  # type: ignore[union-attr]
             if not finished and process.poll() is None:
@@ -499,6 +568,11 @@ def export_timeline(segments: Sequence[Segment], destination: Path | str, settin
     partial = destination.with_name(f".{destination.stem}.partial{expected_suffix}")
     settings = settings.validated()
     pad_rgb = pad_color(settings, remove_background)
+    # Clips that already have transparency keep it. Output has alpha if we key, or if
+    # any clip brings its own (unless the format can't hold it: MP4 is flattened on black).
+    source_alpha = timeline_has_alpha(segments)
+    output_alpha = remove_background or (source_alpha and bool(FORMATS[export_format]["alpha"]))
+    flatten = source_alpha and not output_alpha
 
     with contextlib.ExitStack() as stack:
         audio_args: list[str] = []
@@ -509,14 +583,14 @@ def export_timeline(segments: Sequence[Segment], destination: Path | str, settin
                 audio_args = ["-i", str(wav), "-map", "0:v:0", "-map", "1:a:0",
                               *AUDIO_CODECS[export_format], "-shortest"]
         command = [find_binary("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y",
-                   "-f", "rawvideo", "-pix_fmt", "rgba" if remove_background else "rgb24",
+                   "-f", "rawvideo", "-pix_fmt", "rgba" if output_alpha else "rgb24",
                    "-s", f"{canvas.width}x{canvas.height}",
                    "-framerate", str(canvas.frame_rate), "-i", "-", *audio_args,
                    *([] if audio_args else ["-an"]),
-                   *encoder_arguments(export_format, webm_crf, alpha=remove_background),
+                   *encoder_arguments(export_format, webm_crf, alpha=output_alpha),
                    str(partial)]
-        written = _encode(command, iter_timeline_frames(segments, canvas, pad_rgb), settings,
-                          remove_background, mirror_loop,
+        frames = iter_timeline_frames(segments, canvas, pad_rgb, alpha=source_alpha)
+        written = _encode(command, frames, settings, remove_background, mirror_loop, flatten,
                           timeline_frame_count(segments, canvas, mirror_loop),
                           partial, progress, cancel)
     os.replace(partial, destination)
@@ -526,7 +600,7 @@ def export_timeline(segments: Sequence[Segment], destination: Path | str, settin
 
 
 def _encode(command: list[str], frames: Iterator[np.ndarray], settings: KeySettings,
-            remove_background: bool, mirror_loop: bool, expected: int, partial: Path,
+            remove_background: bool, mirror_loop: bool, flatten: bool, expected: int, partial: Path,
             progress: ProgressCallback | None, cancel: threading.Event | None) -> int:
     written = 0
     with tempfile.TemporaryFile() as log, contextlib.ExitStack() as stack:
@@ -546,7 +620,7 @@ def _encode(command: list[str], frames: Iterator[np.ndarray], settings: KeySetti
                     progress(written, max(written, expected))
 
             for keyed, packed in _processed_frames(frames, settings, compress=mirror_loop,
-                                                   key=remove_background):
+                                                   key=remove_background, flatten=flatten):
                 emit(keyed.tobytes())
                 if spool is not None and packed is not None:
                     spool.append(packed)
@@ -573,16 +647,38 @@ def _encode(command: list[str], frames: Iterator[np.ndarray], settings: KeySetti
     return written
 
 
+def process_frame(frame: np.ndarray, settings: KeySettings, key: bool = True,
+                  flatten: bool = False) -> np.ndarray:
+    """Key (or pass through) one RGB or RGBA frame.
+
+    For RGBA input the new key is combined with the transparency the clip already
+    had. ``flatten`` composites RGBA onto black for formats without alpha.
+    """
+    if key:
+        if frame.shape[2] == 4:
+            keyed = key_frame(np.ascontiguousarray(frame[..., :3]), settings)
+            combined = (keyed[..., 3].astype(np.uint16) * frame[..., 3] + 127) // 255
+            keyed[..., 3] = combined.astype(np.uint8)
+            keyed[keyed[..., 3] == 0, :3] = 0
+            return keyed
+        return key_frame(frame, settings)
+    if flatten and frame.shape[2] == 4:
+        alpha = frame[..., 3:4].astype(np.uint16)
+        return ((frame[..., :3].astype(np.uint16) * alpha + 127) // 255).astype(np.uint8)
+    return frame
+
+
 def _processed_frames(frames: Iterator[np.ndarray], settings: KeySettings, compress: bool = False,
-                      key: bool = True) -> Iterator[tuple[np.ndarray, bytes | None]]:
+                      key: bool = True, flatten: bool = False
+                      ) -> Iterator[tuple[np.ndarray, bytes | None]]:
     """Key frames on a small thread pool while preserving frame order.
 
     With ``compress`` each frame is also zlib-packed on the worker thread (zlib
     releases the GIL) for the mirror-loop spool. With ``key=False`` frames pass
-    through unchanged.
+    through unchanged (or flattened onto black when ``flatten``).
     """
     def work(frame: np.ndarray) -> tuple[np.ndarray, bytes | None]:
-        result = key_frame(frame, settings) if key else frame
+        result = process_frame(frame, settings, key, flatten)
         return result, (zlib.compress(result.tobytes(), SPOOL_COMPRESSION) if compress else None)
 
     workers = max(1, min(6, (os.cpu_count() or 2) - 1))

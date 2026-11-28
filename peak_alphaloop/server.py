@@ -41,9 +41,10 @@ import numpy as np
 from PIL import Image
 
 from . import __version__, updater
-from .keying import COLOR_PRESETS, PRESETS, KeySettings, alpha_matte, key_frame
+from .keying import COLOR_PRESETS, PRESETS, KeySettings, alpha_matte
 from .media import (DEFAULT_WEBM_CRF, FORMATS, Canvas, ExportCancelled, MediaError, Segment,
-                    VideoInfo, export_timeline, output_suffix, pad_color, probe, read_frame,
+                    VideoInfo, export_timeline, output_suffix, pad_color, probe, process_frame,
+                    read_frame,
                     timeline_frame_count)
 
 PREVIEW_MAX_WIDTH = 960
@@ -122,14 +123,15 @@ class Workspace:
 
     def frame(self, clip: Clip, seconds: float, canvas: Canvas | None = None,
               pad_rgb: tuple[int, int, int] = (0, 0, 0),
-              max_width: int = PREVIEW_MAX_WIDTH) -> np.ndarray:
-        key = (clip.id, round(seconds, 3), canvas, pad_rgb, max_width)
+              max_width: int = PREVIEW_MAX_WIDTH, flip_h: bool = False,
+              flip_v: bool = False) -> np.ndarray:
+        key = (clip.id, round(seconds, 3), canvas, pad_rgb, max_width, flip_h, flip_v)
         with self.lock:
             cached = self.frames.get(key)
             if cached is not None:
                 self.frames.move_to_end(key)
                 return cached
-        frame = read_frame(clip.path, seconds, max_width, canvas, pad_rgb)
+        frame = read_frame(clip.path, seconds, max_width, canvas, pad_rgb, flip_h, flip_v)
         with self.lock:
             self.frames[key] = frame
             while len(self.frames) > 48:
@@ -199,10 +201,12 @@ class Workspace:
 
 def render_preview(frame: np.ndarray, settings: KeySettings, view: str,
                    image_format: str = "png") -> bytes:
+    """``frame`` is RGB, or RGBA for clips that already carry transparency."""
+    mode = "RGBA" if frame.shape[2] == 4 else "RGB"
     if view == "original" or view == "plain":
-        image = Image.fromarray(frame, "RGB")
+        image = Image.fromarray(frame, mode)
     else:
-        keyed = key_frame(frame, settings)
+        keyed = process_frame(frame, settings, key=True)
         image = (Image.fromarray(alpha_matte(keyed), "RGB") if view == "matte"
                  else Image.fromarray(keyed, "RGBA"))
     buffer = io.BytesIO()
@@ -211,6 +215,10 @@ def render_preview(frame: np.ndarray, settings: KeySettings, view: str,
     else:
         image.save(buffer, "PNG", compress_level=1)
     return buffer.getvalue()
+
+
+def _flag(query: dict[str, str], name: str) -> bool:
+    return query.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _canvas_from_query(workspace: Workspace, query: dict[str, str]) -> Canvas | None:
@@ -390,7 +398,7 @@ def make_handler(workspace: Workspace, token: str | None = None):
             canvas = _canvas_from_query(workspace, query)
             width = max(32, min(PREVIEW_MAX_WIDTH, int(query.get("w", PREVIEW_MAX_WIDTH))))
             frame = workspace.frame(clip, seconds, canvas, pad_color(settings, remove_background),
-                                    width)
+                                    width, _flag(query, "flip_h"), _flag(query, "flip_v"))
             image_format = "jpeg" if query.get("format") == "jpeg" else "png"
             body = render_preview(frame, settings, view, image_format)
             self._send(HTTPStatus.OK, body, f"image/{image_format}",
@@ -400,13 +408,14 @@ def make_handler(workspace: Workspace, token: str | None = None):
         def _sample(self, clip: Clip, query: dict[str, str]) -> None:
             """Median color around a point; x and y are 0-1 fractions of the frame."""
             canvas = _canvas_from_query(workspace, query)
-            frame = workspace.frame(clip, float(query.get("t", "0")), canvas)
+            frame = workspace.frame(clip, float(query.get("t", "0")), canvas,
+                                    flip_h=_flag(query, "flip_h"), flip_v=_flag(query, "flip_v"))
             height, width = frame.shape[:2]
             x = min(width - 1, max(0, int(float(query["x"]) * width)))
             y = min(height - 1, max(0, int(float(query["y"]) * height)))
             radius = max(1, int(query.get("radius", "3")))
             patch = frame[max(0, y - radius):y + radius + 1, max(0, x - radius):x + radius + 1]
-            red, green, blue = (int(v) for v in np.median(patch.reshape(-1, 3), axis=0))
+            red, green, blue = (int(v) for v in np.median(patch[..., :3].reshape(-1, 3), axis=0))
             self._json({"color": f"#{red:02x}{green:02x}{blue:02x}"})
 
         def _export(self) -> None:
@@ -429,7 +438,9 @@ def make_handler(workspace: Workspace, token: str | None = None):
                 if not 0 <= start < end:
                     raise ValueError("Each segment needs an end after its start.")
                 clips.append(clip)
-                segments.append(Segment(clip.path, start, end, bool(item.get("reverse", False))))
+                segments.append(Segment(clip.path, start, end, bool(item.get("reverse", False)),
+                                        bool(item.get("flip_h", False)),
+                                        bool(item.get("flip_v", False))))
             job = workspace.start_job(
                 segments, clips[0].display_name, str(payload.get("format", "webm")), settings, crf,
                 mirror_loop=bool(payload.get("mirror_loop", False)),

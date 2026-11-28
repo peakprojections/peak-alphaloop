@@ -28,7 +28,8 @@ def build_parser() -> argparse.ArgumentParser:
                "  alphaloop-cli talent.mp4 -b '#2aa34a' -p hard   # green screen\n"
                "  alphaloop-cli waves.mp4 -n -m                   # just a seamless loop (MP4)\n"
                "  alphaloop-cli a.mp4 b.mp4 --join -n -o out.mp4  # join two clips\n"
-               "  alphaloop-cli clip.mp4 --start 2 --end 5.5 --reverse -n",
+               "  alphaloop-cli clip.mp4 --start 2 --end 5.5 --reverse -n\n"
+               "  alphaloop-cli sleigh.webm --flip-h -b black   # mirror left-to-right",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("input", type=Path, nargs="+", help="Source video file(s).")
@@ -62,6 +63,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--end", type=float, default=None, metavar="SECONDS",
                         help="Trim: stop each input at this time.")
     parser.add_argument("--reverse", action="store_true", help="Play the clip(s) backwards.")
+    parser.add_argument("--flip-h", "--flip", dest="flip_h", action="store_true",
+                        help="Mirror the picture left-to-right (something moving left now moves right).")
+    parser.add_argument("--flip-v", dest="flip_v", action="store_true",
+                        help="Mirror the picture top-to-bottom.")
     parser.add_argument("-j", "--join", action="store_true",
                         help="Join all inputs, in order, into one output (size and frame rate of "
                              "the first). Without it, each input is exported separately.")
@@ -75,7 +80,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.format is None:
-        args.format = "mp4" if args.no_key else "webm"
+        # Without keying default to MP4, unless an input already has transparency to keep.
+        try:
+            keeps_alpha = any(probe(path).has_alpha for path in args.input)
+        except MediaError:
+            keeps_alpha = False
+        args.format = "mp4" if args.no_key and not keeps_alpha else "webm"
     if args.format == "mp4" and not args.no_key:
         print("alphaloop-cli: MP4 cannot hold transparency; use --no-key or choose webm/prores.",
               file=sys.stderr)
@@ -104,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     def segment(path: Path) -> Segment:
-        return Segment(path, args.start, args.end, args.reverse)
+        return Segment(path, args.start, args.end, args.reverse, args.flip_h, args.flip_v)
 
     jobs = ([(args.input, args.input[0])] if args.join else [([path], path) for path in args.input])
     failures = 0
