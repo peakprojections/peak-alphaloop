@@ -120,3 +120,82 @@ class TimelineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def alpha_webm(path: Path, frames: int = 6, size=(64, 32)) -> Path:
+    """Transparent WebM: an opaque block on the left half with a soft edge."""
+    width, height = size
+    process = subprocess.Popen(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba",
+         "-s", f"{width}x{height}", "-r", "10", "-i", "-", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+         "-crf", "10", "-b:v", "0", "-auto-alt-ref", "0", str(path)], stdin=subprocess.PIPE)
+    assert process.stdin is not None
+    for _ in range(frames):
+        frame = np.zeros((height, width, 4), np.uint8)
+        frame[8:24, 4:24] = (240, 120, 20, 255)
+        frame[8:24, 24:28] = (240, 120, 20, 128)
+        process.stdin.write(frame.tobytes())
+    process.stdin.close()
+    assert process.wait() == 0
+    return path
+
+
+@unittest.skipUnless(HAS_FFMPEG, "FFmpeg is not installed")
+class FlipAndAlphaTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+
+    def test_flips_mirror_the_picture(self) -> None:
+        clip = lavfi_clip(self.folder / "src.mp4", "testsrc2=s=64x36:r=10:d=1")
+        canvas = Canvas.of(probe(clip))
+        plain = next(iter_timeline_frames([Segment(clip, 0, 0.1)], canvas)).astype(int)
+        for flip_h, flip_v, expected in ((True, False, plain[:, ::-1]), (False, True, plain[::-1]),
+                                         (True, True, plain[::-1, ::-1])):
+            with self.subTest(flip_h=flip_h, flip_v=flip_v):
+                frame = next(iter_timeline_frames([Segment(clip, 0, 0.1, flip_h=flip_h, flip_v=flip_v)],
+                                                  canvas)).astype(int)
+                self.assertLess(np.abs(frame - expected).mean(), 1.0)
+                self.assertLess(np.abs(read_frame(clip, 0.0, flip_h=flip_h, flip_v=flip_v).astype(int)
+                                       - expected).mean(), 1.0)
+
+    def test_transparent_source_is_detected_and_kept(self) -> None:
+        source = alpha_webm(self.folder / "sleigh.webm")
+        info = probe(source)
+        self.assertTrue(info.has_alpha)
+        self.assertEqual(info.alpha_decoder, ["-c:v", "libvpx-vp9"])
+        self.assertFalse(probe(lavfi_clip(self.folder / "plain.mp4", "testsrc2=s=64x32:r=10:d=1")).has_alpha)
+        frame = read_frame(source, 0.1)
+        self.assertEqual(frame.shape, (32, 64, 4))
+        self.assertEqual(frame[16, 40, 3], 0)          # transparent right half
+        self.assertGreater(frame[16, 10, 3], 245)      # opaque block
+
+        for export_format, suffix in (("webm", ".webm"), ("prores", ".mov")):
+            with self.subTest(format=export_format):
+                output = self.folder / f"flipped{suffix}"
+                export_timeline([Segment(source, flip_h=True)], output, preset("soft"), export_format,
+                                remove_background=False)
+                frames = decode_all_rgba(output)
+                self.assertEqual(len(frames), 6)
+                first = frames[0].astype(int)
+                self.assertLess(first[16, 10, 3], 10)      # block moved off the left...
+                self.assertGreater(first[16, 53, 3], 240)  # ...to the right
+                self.assertTrue(100 < first[16, 38, 3] < 160)  # soft edge kept, mirrored
+
+    def test_mp4_flattens_transparency_onto_black(self) -> None:
+        source = alpha_webm(self.folder / "sleigh.webm")
+        output = self.folder / "flat.mp4"
+        export_timeline([Segment(source)], output, preset("soft"), "mp4", remove_background=False)
+        first = decode_all_rgba(output)[0].astype(int)
+        self.assertEqual(first[..., 3].min(), 255)
+        self.assertLess(first[16, 40, :3].max(), 12)       # was transparent -> black
+        self.assertGreater(first[16, 10, 0], 200)
+
+    def test_keying_a_transparent_clip_never_adds_opacity(self) -> None:
+        source = alpha_webm(self.folder / "sleigh.webm")
+        output = self.folder / "keyed.mov"
+        export_timeline([Segment(source)], output, preset("hard"), "prores")
+        keyed = decode_all_rgba(output)[0].astype(int)
+        original = read_frame(source, 0.0).astype(int)
+        self.assertTrue((keyed[..., 3] <= original[..., 3] + 2).all())
+        self.assertGreater(keyed[16, 10, 3], 240)

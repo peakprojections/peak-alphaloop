@@ -111,6 +111,14 @@ class ServerTests(unittest.TestCase):
 
         _, _, body = self.request(f"/api/clips/{info['id']}/sample?t=0.1&x=0.02&y=0.05")
         self.assertEqual(json.loads(body)["color"], "#000000")
+        # The orange block sits left of centre; flipped, the same spot is background.
+        def brightest(color: str) -> int:
+            return max(int(color[i:i + 2], 16) for i in (1, 3, 5))
+
+        _, _, body = self.request(f"/api/clips/{info['id']}/sample?t=0.1&x=0.33&y=0.50")
+        self.assertGreater(brightest(json.loads(body)["color"]), 100)
+        _, _, body = self.request(f"/api/clips/{info['id']}/sample?t=0.1&x=0.33&y=0.50&flip_h=true")
+        self.assertLess(brightest(json.loads(body)["color"]), 12)
         _, _, body = self.request(f"/api/clips/{info['id']}/sample?t=0.1&x=0.40&y=0.50")
         red, _, blue = (int(json.loads(body)["color"][i:i + 2], 16) for i in (1, 3, 5))
         self.assertGreater(red, 200)
@@ -119,7 +127,8 @@ class ServerTests(unittest.TestCase):
         job = self.export({
             "format": "prores", "mirror_loop": True, "settings": {"background": "black"},
             "segments": [{"clip": info["id"], "start": 0, "end": 0.25},
-                         {"clip": info["id"], "start": 0.25, "end": 0.5, "reverse": True}],
+                         {"clip": info["id"], "start": 0.25, "end": 0.5, "reverse": True,
+                          "flip_h": True}],
         })
         self.assertEqual(job["status"], "done", job.get("error"))
         self.assertEqual(job["filename"], "my clip-alpha-loop.mov")
