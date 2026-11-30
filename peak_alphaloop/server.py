@@ -78,6 +78,8 @@ class Job:
     started: float = field(default_factory=time.monotonic)
     finished: float | None = None
     cancel: threading.Event = field(default_factory=threading.Event)
+    created: float = field(default_factory=time.time)  # wall clock, for the session list
+    settings: dict[str, Any] | None = None             # key settings used (None: no keying)
 
     def to_dict(self) -> dict[str, Any]:
         elapsed = (self.finished or time.monotonic()) - self.started
@@ -85,7 +87,8 @@ class Job:
             "id": self.id, "status": self.status, "done": self.done, "total": self.total,
             "error": self.error, "format": self.export_format, "elapsed": round(elapsed, 1),
             "filename": self.output.name, "mirror_loop": self.mirror_loop,
-            "remove_background": self.remove_background,
+            "remove_background": self.remove_background, "created": self.created,
+            "settings": self.settings,
         }
         if self.status == "done" and self.output.is_file():
             data["size"] = self.output.stat().st_size
@@ -156,7 +159,8 @@ class Workspace:
         folder.mkdir()
         suffix = output_suffix(remove_background, mirror_loop)
         output = folder / f"{stem}{suffix}{FORMATS[export_format]['suffix']}"
-        job = Job(job_id, export_format, output, mirror_loop, remove_background)
+        job = Job(job_id, export_format, output, mirror_loop, remove_background,
+                  settings=settings.to_dict() if remove_background else None)
         canvas = canvas or Canvas.of(probe(segments[0].path))
         job.total = timeline_frame_count(segments, canvas, mirror_loop)
         with self.lock:
@@ -188,6 +192,13 @@ class Workspace:
         if job is None:
             raise LookupError("Unknown export.")
         return job
+
+    def finished_exports(self) -> list[Job]:
+        """Exports from this session whose file is still on disk, newest first."""
+        with self.lock:
+            jobs = list(self.jobs.values())
+        done = [job for job in jobs if job.status == "done" and job.output.is_file()]
+        return sorted(done, key=lambda job: job.created, reverse=True)
 
     def busy(self) -> bool:
         with self.lock:
@@ -315,6 +326,8 @@ def make_handler(workspace: Workspace, token: str | None = None):
                         return self._preview(clip, query)
                     if method == "GET" and parts[3:] == ["sample"]:
                         return self._sample(clip, query)
+                if method == "GET" and parts == ["api", "jobs"]:
+                    return self._json({"jobs": [job.to_dict() for job in workspace.finished_exports()]})
                 if len(parts) >= 3 and parts[:2] == ["api", "jobs"]:
                     job = workspace.job(self._id(parts[2]))
                     if method == "GET" and len(parts) == 3:
