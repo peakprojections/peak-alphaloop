@@ -177,6 +177,17 @@
   dialog h3 { margin: 0 0 10px; }
   dialog p { color: #c3cbd8; line-height: 1.55; margin: 0 0 10px; }
   dialog a { color: var(--accent); }
+  #sessionBtn { margin-top: 12px; }
+  dialog.exports { width: min(560px, calc(100vw - 32px)); }
+  .explist { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; max-height: 55vh; overflow-y: auto; }
+  .exprow { display: flex; gap: 10px; align-items: center; background: var(--panel-2); border: 1px solid var(--line);
+            border-radius: 8px; padding: 10px 12px; }
+  .exprow .meta { flex: 1; min-width: 0; }
+  .exprow .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .exprow .sub { color: var(--muted); font-size: 11.5px; line-height: 1.45; margin-top: 2px; }
+  .exprow .saved { color: var(--good); }
+  .exprow .acts { display: flex; gap: 6px; flex: none; }
+  .tempnote { color: var(--warn); font-size: 12px; line-height: 1.5; margin: 0; }
   .closed { display: grid; place-items: center; height: 100vh; color: var(--muted); text-align: center; }
 </style>
 </head>
@@ -340,6 +351,8 @@
         <button class="btn wide" id="playBtn">Play result in preview</button>
       </div>
       <button class="btn wide hidden" id="cancelRun" style="margin-top:8px">Cancel export</button>
+      <button class="btn wide small" id="sessionBtn" disabled
+              title="See and download every video exported since Peak Alphaloop opened">Show exports from this session</button>
     </section>
   </aside>
 </div>
@@ -358,6 +371,14 @@
   <div style="text-align:right"><button class="btn" onclick="document.getElementById('about').close()">Close</button></div>
 </dialog>
 
+<dialog id="exportsDialog" class="exports">
+  <h3>Exports from this session</h3>
+  <p class="tempnote">These files are temporary. They are deleted when Peak Alphaloop closes,
+    so download any you want to keep.</p>
+  <div class="explist" id="expList"></div>
+  <div style="text-align:right"><button class="btn" onclick="document.getElementById('exportsDialog').close()">Close</button></div>
+</dialog>
+
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -371,6 +392,7 @@ const state = {
               key_color: "#00b140", despill: true },
   presets: {}, colorPresets: {}, crf: 30, job: null, previewToken: 0, picking: false, pickedOnce: false,
   mirrorLoop: false, removeBg: true, includeAudio: false, undo: [], redo: [], uidSeq: 1,
+  downloaded: new Set(), // export job ids downloaded from this tab
 };
 
 // ---------------------------------------------------------------- helpers
@@ -755,17 +777,64 @@ async function pollJob() {
       $("download").href = job.download; $("download").setAttribute("download", job.filename);
       $("playBtn").classList.toggle("hidden", job.format === "prores");
       $("result").classList.add("show");
+      refreshSessionBtn();
     } else if (job.status === "cancelled") { setStatus("Export cancelled."); $("bar").style.width = "0"; }
     else setStatus(job.error || "Export failed.", "err");
   } catch (e) { finishRun(); setStatus(e.message, "err"); }
 }
 function finishRun() { $("cancelRun").classList.add("hidden"); syncControls(); }
-function playResult() {
-  if (!state.job || state.job.format === "prores") return;
+function playResult(job = state.job) {
+  if (!job || job.format === "prores") return;
   const video = $("playback");
-  video.src = `${state.job.stream}?v=${state.job.id}`;
+  video.src = `${job.stream}?v=${job.id}`;
   $("preview").classList.add("hidden"); video.classList.remove("hidden"); $("closeVid").classList.remove("hidden");
   state.view = "result"; syncControls(); video.play().catch(() => {});
+}
+
+// ---------------------------------------------------------------- session exports
+// Every finished export stays in the session's temp folder until the app closes,
+// so an export that was never downloaded can still be saved from here.
+async function sessionExports() { return (await api("/api/jobs")).jobs; }
+async function refreshSessionBtn() {
+  try {
+    const n = (await sessionExports()).length;
+    $("sessionBtn").disabled = !n;
+    $("sessionBtn").textContent = n ? `Show exports from this session (${n})` : "Show exports from this session";
+  } catch {}
+}
+function formatName(job) {
+  if (job.format === "prores") return job.remove_background ? "ProRes 4444" : "ProRes 422 HQ";
+  return { webm: "WebM", mp4: "MP4" }[job.format] || job.format;
+}
+function keyDescription(job) {
+  const s = job.settings;
+  if (!job.remove_background || !s) return "Background kept";
+  const bg = s.background === "color" ? `${s.key_color} background` : `${s.background} background`;
+  return `Removed ${bg} · threshold ${s.threshold.toFixed(3)} · softness ${s.softness.toFixed(3)}`;
+}
+async function openSessionExports() {
+  let jobs;
+  try { jobs = await sessionExports(); } catch (e) { setStatus(e.message, "err"); return; }
+  const list = $("expList"); list.innerHTML = "";
+  if (!jobs.length) list.innerHTML = '<div class="info">No exports yet in this session.</div>';
+  for (const job of jobs) {
+    const row = document.createElement("div"); row.className = "exprow";
+    const when = new Date(job.created * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" });
+    row.innerHTML = `<div class="meta"><div class="name"></div><div class="sub l1"></div><div class="sub l2"></div></div>
+      <div class="acts"><button class="btn small play">▶ Play</button><a class="btn small primary dl">Download</a></div>`;
+    row.querySelector(".name").textContent = job.filename;
+    row.querySelector(".l1").textContent = `${when} · ${formatName(job)} · ${fmtBytes(job.size)}` +
+      (job.mirror_loop ? " · mirror loop" : "");
+    const l2 = row.querySelector(".l2"); l2.textContent = keyDescription(job);
+    if (state.downloaded.has(job.id)) l2.insertAdjacentHTML("beforeend", ' · <span class="saved">✓ downloaded</span>');
+    const dl = row.querySelector(".dl"); dl.href = job.download; dl.setAttribute("download", job.filename);
+    dl.onclick = () => { state.downloaded.add(job.id); setTimeout(openSessionExports, 300); };
+    const play = row.querySelector(".play");
+    if (job.format === "prores") play.classList.add("hidden");
+    play.onclick = () => { $("exportsDialog").close(); playResult(job); };
+    list.appendChild(row);
+  }
+  if (!$("exportsDialog").open) $("exportsDialog").showModal();
 }
 
 // ---------------------------------------------------------------- wiring
@@ -857,7 +926,9 @@ $("preview").addEventListener("click", async (e) => {
 });
 $("exportBtn").onclick = startExport;
 $("cancelRun").onclick = () => state.job && api(`/api/jobs/${state.job.id}/cancel`, { method: "POST" });
-$("playBtn").onclick = playResult;
+$("playBtn").onclick = () => playResult();
+$("download").addEventListener("click", () => { if (state.job) state.downloaded.add(state.job.id); });
+$("sessionBtn").onclick = openSessionExports;
 $("aboutBtn").onclick = () => $("about").showModal();
 $("quitBtn").onclick = async () => {
   if (state.job?.status === "running" && !confirm("An export is still running. Quit anyway?")) return;
@@ -866,7 +937,7 @@ $("quitBtn").onclick = async () => {
 };
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && state.picking) { state.picking = false; syncControls(); return; }
-  if (typing() || $("about").open) return;
+  if (typing() || $("about").open || $("exportsDialog").open) return;
   const mod = e.ctrlKey || e.metaKey;
   if (mod && e.key.toLowerCase() === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
   if (mod && e.key.toLowerCase() === "y") { e.preventDefault(); redo(); return; }
@@ -918,6 +989,7 @@ async function checkForUpdate() {
   for (const clip of config.clips) { state.clips[clip.id] = clip; state.segments.push(newSeg(clip.id, 0, clip.duration)); }
   if (state.segments.length) state.selected = state.segments[0].uid;
   renderStrip(); syncControls(); schedulePreview(0);
+  refreshSessionBtn();  // a reloaded tab still sees this session's earlier exports
   setTimeout(checkForUpdate, 1500);
 })();
 </script>

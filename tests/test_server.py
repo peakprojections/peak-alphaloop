@@ -154,6 +154,25 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 206)
         self.assertEqual(headers["Content-Type"], "video/mp4")
 
+    def test_session_exports_list(self) -> None:
+        self.assertEqual(json.loads(self.request("/api/jobs")[2])["jobs"], [])
+        info = self.upload(make_clip(self.folder / "clip.mp4"))
+        first = self.export({"format": "webm", "settings": {"background": "black", "threshold": 0.1},
+                             "segments": [{"clip": info["id"]}]})
+        second = self.export({"format": "mp4", "remove_background": False,
+                              "segments": [{"clip": info["id"]}]})
+        self.assertEqual((first["status"], second["status"]), ("done", "done"))
+
+        jobs = json.loads(self.request("/api/jobs")[2])["jobs"]
+        self.assertEqual([job["id"] for job in jobs], [second["id"], first["id"]])  # newest first
+        self.assertAlmostEqual(jobs[1]["settings"]["threshold"], 0.1)
+        self.assertIsNone(jobs[0]["settings"])           # no keying, no key settings
+        self.assertGreater(jobs[0]["created"], 1_600_000_000)
+        # The earlier, never-downloaded export can still be fetched.
+        _, headers, data = self.request(jobs[1]["download"])
+        self.assertIn("attachment", headers["Content-Disposition"])
+        self.assertEqual(len(data), jobs[1]["size"])
+
     def test_bad_requests(self) -> None:
         with self.assertRaises(urllib.error.HTTPError) as caught:
             self.request("/api/clips/" + "0" * 32 + "/preview")
