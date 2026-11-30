@@ -109,6 +109,9 @@ for you; on macOS and Linux it links you to the download. Start it with
    Original** views over checker, red, green, white or black backgrounds.
 4. **Export**: choose a format, optionally **Mirror loop** and **Include audio**, then
    **Export video**. Download the file, or play WebM/MP4 results right in the preview.
+   **Show exports from this session** lists every export since the app opened, so you
+   can still download an earlier one after exporting again. Exports are temporary and
+   deleted when the app closes, so download the ones you want to keep.
 
 ### Tips
 
